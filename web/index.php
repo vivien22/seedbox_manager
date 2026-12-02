@@ -12,7 +12,7 @@ const MAX_DEVICES = 5;
 const MAX_LOGIN_FAILURES = 5;      // essais de code d'appairage
 const LOGIN_WINDOW = 900;      // 15 min
 const LOGIN_LOCK = 900;        // blocage 15 min
-const PI_STALE_AFTER = 600;    // la Pi publie au moins toutes les 2 min
+const PI_STALE_AFTER = 600;    // la Pi publie au moins toutes les 30 s
 const SEEDBOX_STALE_AFTER = 120;
 
 session_name('vivien_manager');

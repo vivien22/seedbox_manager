@@ -11,7 +11,7 @@ KEY="/storage/.ssh/feral_transfer"
 HOST="bibien@clymene.feralhosting.com"
 DEST_ROOT="/var/media/RaspPi"
 SOURCES_XML="/storage/.kodi/userdata/sources.xml"
-INTERVAL="2min"
+INTERVAL="30s"
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP="/storage/.config/seedbox-sync-backup-$STAMP"
 
@@ -126,6 +126,7 @@ Description=Synchronisation seedbox toutes les $INTERVAL
 [Timer]
 OnBootSec=2min
 OnUnitInactiveSec=$INTERVAL
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target
