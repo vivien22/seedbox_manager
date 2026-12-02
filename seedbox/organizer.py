@@ -30,6 +30,10 @@ ORGANIZER_QUEUE = BASE + '/organizer_queue'
 ORGANIZER_PROCESSED = BASE + '/organizer_processed'
 ORGANIZER_FAILED = BASE + '/organizer_failed'
 SYNC_READY = BASE + '/sync/ready'
+SYNC_PROCESSED = BASE + '/sync/processed'
+SYNC_CANCELLED = BASE + '/sync/cancelled'
+COMMANDS = BASE + '/commands'
+DISCOVERY_FILE = BASE + '/state/discovery.json'
 
 AUTHFILE = '/media/sdt1/bibien/.config/deluge/auth'
 DELUGE_HOST = '127.0.0.1'
@@ -798,7 +802,108 @@ def process_job(torrent_id, torrent):
     return 'done'
 
 
+# ------------------------------------------- torrents ajoutes dans Deluge
+# Tout torrent portant le label "vivien" est pris en charge, qu'il vienne du
+# site web (le worker cree deja sa tache) ou qu'il ait ete ajoute a la main
+# dans Deluge. Au tout premier passage, les torrents deja termines sont
+# consideres comme connus (deja traites avant cette fonction) et ignores.
+
+def tracked(torrent_id):
+    """Le torrent est-il deja suivi par la chaine seedbox -> Pi ?"""
+    candidates = [
+        os.path.join(ORGANIZER_QUEUE, torrent_id + '.job'),
+        os.path.join(ORGANIZER_PROCESSED, torrent_id + '.job'),
+        os.path.join(ORGANIZER_FAILED, torrent_id + '.job'),
+        os.path.join(SYNC_READY, torrent_id + '.json'),
+        os.path.join(SYNC_PROCESSED, torrent_id + '.json'),
+        os.path.join(SYNC_CANCELLED, torrent_id + '.json'),
+        os.path.join(COMMANDS, torrent_id + '.remove'),
+    ]
+    return any(os.path.exists(path) for path in candidates)
+
+
+def enqueue_job(torrent_id):
+    if not os.path.isdir(ORGANIZER_QUEUE):
+        os.makedirs(ORGANIZER_QUEUE)
+    job_path = os.path.join(ORGANIZER_QUEUE, torrent_id + '.job')
+    if not os.path.exists(job_path):
+        atomic_write(ORGANIZER_QUEUE, job_path, torrent_id + '\n', '.organizer-')
+
+
+def read_discovery():
+    try:
+        with open(DISCOVERY_FILE, 'r') as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else None
+    except (IOError, OSError, ValueError):
+        return None
+
+
+def write_discovery(data):
+    directory = os.path.dirname(DISCOVERY_FILE)
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    atomic_write(directory, DISCOVERY_FILE, json.dumps(data, sort_keys=True), '.discovery-')
+
+
+def discover(status):
+    """Cree une tache pour chaque torrent "vivien" pas encore suivi."""
+    labeled = dict(
+        (to_unicode(torrent_id).lower(), torrent)
+        for torrent_id, torrent in status.items()
+        if torrent.get('label') == LABEL
+    )
+
+    data = read_discovery()
+    if data is None:
+        known = sorted(i for i, t in labeled.items() if t.get('is_finished'))
+        data = {'initialized_at': int(time.time()), 'known': known}
+        write_discovery(data)
+        output(u'[DECOUVERTE] Activee : %d torrent(s) "%s" deja termine(s) consideres comme '
+               u'deja traites' % (len(known), LABEL))
+
+    known = set(data.get('known', []))
+    added = []
+
+    for torrent_id in sorted(labeled):
+        if torrent_id in known or not valid_torrent_id(torrent_id) or tracked(torrent_id):
+            continue
+        enqueue_job(torrent_id)
+        added.append(torrent_id)
+        output(u'[DECOUVERTE] Nouveau torrent "%s" : %s (%s)' % (
+            LABEL, to_unicode(labeled[torrent_id].get('name', '')), torrent_id))
+
+    # On oublie les torrents qui ne sont plus dans Deluge
+    still_known = sorted(known & set(labeled))
+    if still_known != sorted(known):
+        data['known'] = still_known
+        write_discovery(data)
+
+    return added
+
+
+def on_overview(overview):
+    """Etape 1 : liste legere de tous les torrents (label, termine)."""
+    try:
+        discover(overview)
+    except Exception as exc:
+        output(u'[ERREUR DECOUVERTE] ' + error_text(exc))
+
+    jobs = read_organizer_queue()
+    if not jobs:
+        stop()
+        return
+
+    # Etape 2 : details (fichiers...) uniquement pour les torrents en file
+    _, client = deluge()
+    keys = ['name', 'label', 'files', 'save_path', 'progress', 'is_finished']
+    d = client.core.get_torrents_status({'id': jobs}, keys)
+    d.addCallback(on_status)
+    d.addErrback(on_error)
+
+
 def on_status(status):
+    status = dict((to_unicode(k).lower(), v) for k, v in status.items())
     jobs = read_organizer_queue()
     if not jobs:
         stop()
@@ -839,9 +944,8 @@ def on_status(status):
 
 def on_connected(result):
     _, client = deluge()
-    keys = ['name', 'label', 'files', 'save_path', 'progress', 'is_finished']
-    d = client.core.get_torrents_status({}, keys)
-    d.addCallback(on_status)
+    d = client.core.get_torrents_status({}, ['name', 'label', 'is_finished'])
+    d.addCallback(on_overview)
     d.addErrback(on_error)
 
 
@@ -865,9 +969,8 @@ def watchdog():
 
 
 def main():
-    if not read_organizer_queue():
-        return  # rien a faire : pas de connexion Deluge inutile
-
+    # Connexion a chaque passage : il faut aussi reperer les torrents
+    # ajoutes a la main dans Deluge avec le label "vivien".
     reactor, client = deluge()
     user, password = read_credentials()
 

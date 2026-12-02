@@ -5,7 +5,7 @@
 | Fichier | Où il va | Rôle |
 |---|---|---|
 | `seedbox/worker.py` | seedbox | ajoute les .torrent déposés à Deluge (label `vivien`) |
-| `seedbox/organizer.py` | seedbox | range Films / Séries, écrit le manifeste pour la Pi |
+| `seedbox/organizer.py` | seedbox | repère les torrents « vivien » (site **ou** ajout manuel dans Deluge), range Films / Séries, écrit le manifeste pour la Pi |
 | `seedbox/commands.py` | seedbox | supprime de Deluge (avec les données) les torrents demandés depuis le site |
 | `seedbox/pair-device.sh` | seedbox | autorise un appareil sur le site (code à usage unique) |
 | `seedbox/status_dump.py` | seedbox | **nouveau** : exporte l'état des téléchargements pour le site |
@@ -92,6 +92,21 @@ sh ~/private/seedbox-manager/pair-device.sh --revoke-all
 .\deploy.ps1 -PiStatus
 ```
 ou directement : `ssh -t root@192.168.1.100 python3 /storage/.config/seedbox-status.py --watch`
+
+## Torrents ajoutés directement dans Deluge
+
+Un torrent ajouté à la main dans Deluge est traité comme un envoi depuis le
+site **dès qu'il porte le label `vivien`** : il est rangé dans Films / Séries
+une fois terminé, puis récupéré par la Pi et ajouté à Kodi. Le label peut être
+mis à l'ajout ou plus tard ; l'emplacement de téléchargement n'a pas
+d'importance (le torrent est déplacé au bon endroit).
+
+Au premier lancement de cette fonction, les torrents `vivien` déjà terminés
+sont considérés comme déjà traités et ignorés (`state/discovery.json`). Pour
+en traiter un quand même :
+```sh
+cd ~/private/seedbox-manager && echo <id> > organizer_queue/<id>.job
+```
 
 ## Suppression depuis le site
 
