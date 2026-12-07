@@ -19,6 +19,15 @@ import re
 import json
 import time
 import tempfile
+import socket
+
+try:  # Python 2 (seedbox)
+    from urllib import urlencode
+    from urllib2 import Request, urlopen, HTTPError, URLError
+except ImportError:  # Python 3 (tests)
+    from urllib.parse import urlencode
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError, URLError
 
 try:
     unicode
@@ -87,6 +96,20 @@ MARKER_RE = re.compile(
 SEASON_DIR_RE = re.compile(r'(?:season|saison)' + SEP + r'*(\d{1,2})', re.I | re.U)
 SEASON_TAG_RE = re.compile(r'(?:^|[ ._/\-])S(\d{1,2})(?:E\d{1,3})?(?=$|[ ._/\-])', re.I | re.U)
 SAMPLE_RE = re.compile(r'(?:^|[ ._/\-\[\(])sample(?=$|[ ._/\-\]\)])', re.I | re.U)
+
+
+# Titres officiels francais via TMDB (base utilisee aussi par Kodi).
+# Desactive tant que tmdb.key n'existe pas.
+TMDB_KEY_FILE = BASE + '/tmdb.key'
+TMDB_CACHE_FILE = BASE + '/state/tmdb-cache.json'
+TMDB_API = 'https://api.themoviedb.org/3'
+TMDB_LANGUAGE = 'fr-FR'
+# TMDB injoignable : apres ce nombre d'echecs, on garde le titre du fichier
+TMDB_FALLBACK_AFTER_ERRORS = 5
+
+
+class TmdbUnavailable(Exception):
+    pass
 
 
 class PermanentError(Exception):
@@ -213,9 +236,9 @@ def show_from_torrent_name(name):
     return normalize_title(remove_trailing_year(cut_at_markers(name)))
 
 
-def film_title(filename):
-    """Titre (Annee). On retient la DERNIERE annee plausible :
-    Blade.Runner.2049.2017 -> Blade Runner 2049 (2017), 1917.2019 -> 1917 (2019)."""
+def film_parts(filename):
+    """(Titre, Annee ou None). On retient la DERNIERE annee plausible :
+    Blade.Runner.2049.2017 -> Blade Runner 2049 / 2017, 1917.2019 -> 1917 / 2019."""
     stem = os.path.splitext(to_unicode(filename))[0]
     stem = cut_at_markers(stem) or stem
 
@@ -226,9 +249,141 @@ def film_title(filename):
             best = (title, match.group(1))
 
     if best:
-        return best[0] + u' (' + best[1] + u')'
+        return best
+    return normalize_title(stem), None
 
-    return normalize_title(stem)
+
+def film_title(filename):
+    title, year = film_parts(filename)
+    return (title + u' (' + year + u')') if (title and year) else title
+
+
+def episode_year(filename):
+    """Annee placee avant SxxEyy (Lupin.2021.S04E01 -> 2021), pour distinguer
+    les series homonymes."""
+    match = re.search(r'(?:^|[ ._\-])((?:19|20)\d{2})[ ._\-]+(?:S\d{1,2}' + SEP + r'?E\d|\d{1,2}x\d{2})',
+                      to_unicode(filename), re.I | re.U)
+    return match.group(1) if match else None
+
+
+# -------------------------------------------------------------------- TMDB
+
+def official_component(value):
+    """Titre officiel -> nom de dossier valide, sans denaturer le titre
+    ("Mission: Impossible" -> "Mission - Impossible", "Spider-Man" inchange)."""
+    value = to_unicode(value).replace(u':', u' -')
+    value = re.sub(r'[<>"/\\|?*\x00-\x1f]', u'', value)
+    value = re.sub(r'\s+', u' ', value, flags=re.U)
+    return value.strip(u' .')
+
+
+def tmdb_key():
+    try:
+        with open(TMDB_KEY_FILE, 'r') as stream:
+            key = stream.read().strip()
+        return key or None
+    except (IOError, OSError):
+        return None
+
+
+def tmdb_cache():
+    try:
+        with open(TMDB_CACHE_FILE, 'r') as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (IOError, OSError, ValueError):
+        return {}
+
+
+def tmdb_cache_store(key, result):
+    cache = tmdb_cache()
+    cache[key] = {'result': result, 'at': int(time.time())}
+    directory = os.path.dirname(TMDB_CACHE_FILE)
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    atomic_write(directory, TMDB_CACHE_FILE,
+                 json.dumps(cache, ensure_ascii=True, sort_keys=True), '.tmdb-')
+
+
+def tmdb_request(path, params):
+    key = tmdb_key()
+    headers = {'Accept': 'application/json'}
+    query = dict((k, to_unicode(v).encode('utf-8')) for k, v in params.items() if v)
+    query['language'] = TMDB_LANGUAGE
+    if len(key) > 40:   # "jeton d'acces en lecture" (v4)
+        headers['Authorization'] = 'Bearer ' + key
+    else:               # "cle d'API" (v3)
+        query['api_key'] = key
+
+    url = TMDB_API + path + '?' + urlencode(query)
+    try:
+        response = urlopen(Request(url, headers=headers), timeout=15)
+        return json.loads(response.read().decode('utf-8')).get('results') or []
+    except HTTPError as exc:
+        if exc.code == 401:
+            raise TmdbUnavailable(u'clé TMDB refusée (tmdb.key)')
+        raise TmdbUnavailable(u'TMDB a répondu %d' % exc.code)
+    except (URLError, socket.timeout, socket.error, ValueError) as exc:
+        raise TmdbUnavailable(u'TMDB injoignable : ' + error_text(exc))
+
+
+def tmdb_lookup(kind, title, year=None, allow_fallback=False):
+    """Titre officiel francais : {'title', 'year', 'id'} ou None.
+    kind = 'movie' ou 'tv'. Resultats mis en cache (titre stable d'un passage
+    a l'autre, une seule requete par titre)."""
+    if not title or not tmdb_key():
+        return None
+
+    cache_key = u'%s|%s|%s' % (kind, to_unicode(title).lower(), year or u'')
+    cache = tmdb_cache()
+    if cache_key in cache:
+        return cache[cache_key]['result']
+
+    try:
+        if kind == 'movie':
+            results = tmdb_request('/search/movie', {'query': title, 'primary_release_year': year}) if year else []
+            if not results:
+                results = tmdb_request('/search/movie', {'query': title})
+            name_key, date_key = 'title', 'release_date'
+        else:
+            results = tmdb_request('/search/tv', {'query': title, 'first_air_date_year': year}) if year else []
+            if not results:
+                results = tmdb_request('/search/tv', {'query': title})
+            name_key, date_key = 'name', 'first_air_date'
+    except TmdbUnavailable:
+        if not allow_fallback:
+            raise
+        output(u'[TMDB] Indisponible : titre du fichier conservé pour « %s »' % to_unicode(title))
+        tmdb_cache_store(cache_key, None)
+        return None
+
+    result = None
+    if results:
+        best = results[0]
+        name = official_component(best.get(name_key) or u'')
+        if name:
+            result = {
+                'title': name,
+                'year': (best.get(date_key) or u'')[:4] or year,
+                'id': best.get('id'),
+            }
+    output(u'[TMDB] « %s »%s -> %s' % (
+        to_unicode(title), (u' (%s)' % year) if year else u'',
+        (u'« %s »' % result['title']) if result else u'aucun résultat, titre du fichier conservé'))
+    tmdb_cache_store(cache_key, result)
+    return result
+
+
+def official_show(show, year, allow_fallback):
+    found = tmdb_lookup('tv', show, year, allow_fallback)
+    return found['title'] if found else show
+
+
+def official_film(title, year, allow_fallback):
+    found = tmdb_lookup('movie', title, year, allow_fallback)
+    if found:
+        return found['title'] + ((u' (%s)' % found['year']) if found.get('year') else u'')
+    return (title + u' (' + year + u')') if (title and year) else title
 
 
 def get_path_season(relative, has_root):
@@ -313,7 +468,7 @@ def read_entries(torrent):
     return entries
 
 
-def build_classification_plan(torrent, videos_root=VIDEOS_ROOT):
+def build_classification_plan(torrent, videos_root=VIDEOS_ROOT, tmdb_fallback=False):
     save_path = to_unicode(torrent.get('save_path', ''))
     if not save_path:
         raise PermanentError(u'Dossier de telechargement absent')
@@ -344,8 +499,14 @@ def build_classification_plan(torrent, videos_root=VIDEOS_ROOT):
         category = u'Series'
         fallback = show_from_torrent_name(torrent.get('name', u''))
         main_show = episodes[0][0] or fallback
+        main_year = None
+        for video in videos:
+            main_year = episode_year(video['filename'])
+            if main_year:
+                break
         main_show = canonical_folder(
-            os.path.join(videos_root, u'Series'), safe_component(main_show))
+            os.path.join(videos_root, u'Series'),
+            official_component(official_show(safe_component(main_show), main_year, tmdb_fallback)))
 
         for item in entries:
             if not should_sync(item):
@@ -368,7 +529,9 @@ def build_classification_plan(torrent, videos_root=VIDEOS_ROOT):
             show = main_show
             if info and info[0]:
                 show = canonical_folder(
-                    os.path.join(videos_root, u'Series'), safe_component(info[0]))
+                    os.path.join(videos_root, u'Series'),
+                    official_component(official_show(
+                        safe_component(info[0]), episode_year(filename), tmdb_fallback)))
             season = info[1] if info else get_path_season(item['path'], has_root)
             folder = (u'Saison %02d' % season) if season is not None else u'Extras'
 
@@ -403,11 +566,12 @@ def build_classification_plan(torrent, videos_root=VIDEOS_ROOT):
     else:
         category = u'Films'
         main_video = sorted(videos, key=lambda e: e['size'], reverse=True)[0]
-        title = film_title(main_video['filename'])
-        if not title:
-            title = film_title(to_unicode(torrent.get('name', u'')) + u'.mkv')
+        name, year = film_parts(main_video['filename'])
+        if not name:
+            name, year = film_parts(to_unicode(torrent.get('name', u'')) + u'.mkv')
+        title = official_film(safe_component(name), year, tmdb_fallback)
         title = canonical_folder(
-            os.path.join(videos_root, u'Films'), safe_component(title))
+            os.path.join(videos_root, u'Films'), official_component(title))
 
         for item in entries:
             if not should_sync(item):
@@ -745,8 +909,10 @@ def process_job(torrent_id, torrent):
         output(u'[EN ATTENTE] Telechargement en cours : ' + torrent_id)
         return 'waiting'
 
-    plan = build_classification_plan(torrent)
     state = read_organizer_state(torrent_id)
+    errors = int((state.get('errors') or {}).get('count', 0))
+    plan = build_classification_plan(
+        torrent, tmdb_fallback=errors >= TMDB_FALLBACK_AFTER_ERRORS)
 
     current_path = os.path.realpath(to_unicode(torrent.get('save_path', '')))
     destination = os.path.realpath(plan['storage_path'])

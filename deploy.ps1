@@ -18,6 +18,10 @@
     .\deploy.ps1 -Unpair PC          retire l'acces a un appareil
     .\deploy.ps1 -Devices            liste des appareils autorises
 
+  Titres officiels francais (TMDB)
+    .\deploy.ps1 -TmdbKey <cle>      enregistre ta cle TMDB et la teste
+    .\deploy.ps1 -TmdbKey test       reteste la cle enregistree
+
   Suivi
     .\deploy.ps1 -PiStatus           transferts en cours sur la Pi, vitesse en direct
 
@@ -38,6 +42,7 @@ param(
     [string]$Unpair = "",
     [Alias("ListDevices")]
     [switch]$Devices,
+    [string]$TmdbKey = "",
     [Alias("h")]
     [switch]$Help
 )
@@ -89,6 +94,12 @@ if ($Pair) {
 }
 if ($Unpair) {
     Invoke-Native "pair-device.sh" { ssh $SeedboxHost "sh $pairScript --revoke $Unpair" }
+    exit 0
+}
+if ($TmdbKey) {
+    if ($TmdbKey -notmatch '^[A-Za-z0-9._-]+$') { Fail "Cle TMDB invalide" }
+    $arg = $(if ($TmdbKey -eq "test") { "--test" } else { $TmdbKey })
+    Invoke-Native "tmdb-key.sh" { ssh $SeedboxHost "sh /media/sdt1/bibien/private/seedbox-manager/tmdb-key.sh $arg" }
     exit 0
 }
 if ($Devices) {

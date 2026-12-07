@@ -8,6 +8,7 @@
 | `seedbox/organizer.py` | seedbox | repère les torrents « vivien » (site **ou** ajout manuel dans Deluge), range Films / Séries, écrit le manifeste pour la Pi |
 | `seedbox/commands.py` | seedbox | supprime de Deluge (avec les données) les torrents demandés depuis le site |
 | `seedbox/pair-device.sh` | seedbox | autorise un appareil sur le site (code à usage unique) |
+| `seedbox/tmdb-key.sh` | seedbox | enregistre et teste la clé TMDB (titres officiels français) |
 | `seedbox/status_dump.py` | seedbox | **nouveau** : exporte l'état des téléchargements pour le site |
 | `seedbox/seedbox-loop.sh` | seedbox | boucle toutes les 15 s (worker → organiseur → état) |
 | `web/index.php` | seedbox (public_html) | envoi de torrents + **suivi seedbox et Pi en direct** |
@@ -92,6 +93,23 @@ sh ~/private/seedbox-manager/pair-device.sh --revoke-all
 .\deploy.ps1 -PiStatus
 ```
 ou directement : `ssh -t root@192.168.1.100 python3 /storage/.config/seedbox-status.py --watch`
+
+## Titres officiels français (TMDB)
+
+Les dossiers des films et des séries prennent le **titre officiel français**
+trouvé sur [TMDB](https://www.themoviedb.org) (la base utilisée par Kodi),
+au lieu du titre tiré du nom de fichier :
+`The.Dark.Knight.2008.1080p.mkv` → `Films/The Dark Knight - Le Chevalier noir (2008)/`.
+
+1. Crée un compte gratuit sur themoviedb.org, puis dans *Paramètres → API*,
+   demande une clé (usage personnel) et copie le **jeton d'accès en lecture**
+   (ou la clé d'API, les deux marchent).
+2. Enregistre-la : `.\deploy.ps1 -TmdbKey <clé>` (elle est testée aussitôt).
+
+Sans clé, ou si TMDB ne trouve rien, le titre du fichier est conservé. Si TMDB
+est injoignable, l'organiseur réessaie quelques fois puis garde le titre du
+fichier. Les réponses sont mises en cache (`state/tmdb-cache.json`) : un
+titre ne change plus une fois choisi.
 
 ## Torrents ajoutés directement dans Deluge
 

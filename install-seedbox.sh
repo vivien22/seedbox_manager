@@ -19,7 +19,7 @@ die()  { printf '\n\033[31mERREUR : %s\033[0m\n' "$*" >&2; exit 1; }
 # --------------------------------------------------------------- verifications
 say "Vérifications"
 
-for f in seedbox/worker.py seedbox/organizer.py seedbox/status_dump.py seedbox/commands.py seedbox/pair-device.sh \
+for f in seedbox/worker.py seedbox/organizer.py seedbox/status_dump.py seedbox/commands.py seedbox/pair-device.sh seedbox/tmdb-key.sh \
          seedbox/seedbox-loop.sh web/index.php; do
     [ -f "$HERE/$f" ] || die "fichier manquant dans le paquet : $f"
 done
@@ -54,6 +54,7 @@ for f in worker.py organizer.py status_dump.py commands.py; do
 done
 sh -n "$HERE/seedbox/seedbox-loop.sh" || die "erreur de syntaxe dans seedbox-loop.sh"
 sh -n "$HERE/seedbox/pair-device.sh" || die "erreur de syntaxe dans pair-device.sh"
+sh -n "$HERE/seedbox/tmdb-key.sh" || die "erreur de syntaxe dans tmdb-key.sh"
 command -v sha256sum >/dev/null || die "sha256sum introuvable"
 if command -v php >/dev/null; then
     php -l "$HERE/web/index.php" >/dev/null || die "erreur de syntaxe dans index.php"
@@ -74,7 +75,7 @@ ok "locale $LOCALE"
 # ----------------------------------------------------------------- sauvegarde
 say "Sauvegarde dans $BACKUP"
 mkdir -p "$BACKUP"
-for f in worker.py organizer.py organizer_v2.py status_dump.py commands.py pair-device.sh seedbox-loop.sh; do
+for f in worker.py organizer.py organizer_v2.py status_dump.py commands.py pair-device.sh tmdb-key.sh seedbox-loop.sh; do
     if [ -f "$BASE/$f" ]; then cp -p "$BASE/$f" "$BACKUP/"; fi
 done
 if [ -f "$WEB/index.php" ]; then cp -p "$WEB/index.php" "$BACKUP/index.php"; fi
@@ -113,7 +114,7 @@ mkdir -p "$BASE/logs" "$BASE/status" "$BASE/state" "$BASE/organizer_queue" \
          "$BASE/processed" "$BASE/failed" "$BASE/commands"
 chmod 700 "$BASE/status" "$BASE/state" "$BASE/commands"
 
-for f in worker.py organizer.py status_dump.py commands.py pair-device.sh seedbox-loop.sh; do
+for f in worker.py organizer.py status_dump.py commands.py pair-device.sh tmdb-key.sh seedbox-loop.sh; do
     cp "$HERE/seedbox/$f" "$BASE/$f"
     chmod 700 "$BASE/$f"
 done
@@ -178,6 +179,14 @@ say "Derniers journaux"
 for log in organizer.log status.log commands.log; do
     if [ -f "$BASE/logs/$log" ]; then echo "--- $log"; tail -n 8 "$BASE/logs/$log"; fi
 done
+
+if [ ! -f "$BASE/tmdb.key" ]; then
+    cat <<EOF
+
+Titres officiels français (TMDB) désactivés : aucune clé.
+  Active-les avec : .\\deploy.ps1 -TmdbKey <ta clé TMDB>
+EOF
+fi
 
 if [ "$FRESH" = 1 ]; then
     cat <<EOF
