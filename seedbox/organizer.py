@@ -190,8 +190,39 @@ def clean_name(value):
     return value.strip(u' .-_')
 
 
+SMALL_WORDS = set([
+    u'a', u'an', u'and', u'at', u'by', u'for', u'from', u'in', u'of', u'on', u'or',
+    u'the', u'to', u'vs', u'with', u'au', u'aux', u'de', u'des', u'du', u'en', u'et',
+    u'la', u'le', u'les', u'ou', u'pour', u'sur', u'un', u'une',
+])
+ACRONYMS = set([u'us', u'uk', u'usa', u'fbi', u'cia', u'csi', u'ncis', u'swat', u'tv', u'dc'])
+
+
+def is_badly_cased(value):
+    """Tout en minuscules ou tout en majuscules (ex. the.office.us, THE.OFFICE)."""
+    letters = [c for c in to_unicode(value) if c.isalpha()]
+    return bool(letters) and (all(c.islower() for c in letters) or all(c.isupper() for c in letters))
+
+
+def smart_title(value):
+    """the countess of monte cristo -> The Countess of Monte Cristo
+    (ne touche pas un titre deja correctement ecrit)."""
+    if not is_badly_cased(value):
+        return value
+    words = to_unicode(value).lower().split(u' ')
+    result = []
+    for index, word in enumerate(words):
+        if word in ACRONYMS or (re.match(r'^[ivx]{1,4}$', word) and index > 0):
+            result.append(word.upper())                    # II, IV, XIII...
+        elif index > 0 and word in SMALL_WORDS:
+            result.append(word)
+        else:
+            result.append(word[:1].upper() + word[1:])
+    return u' '.join(result)
+
+
 def normalize_title(title):
-    title = clean_name(title)
+    title = smart_title(clean_name(title))
     # "L affaire" -> "L'affaire", "D argent" -> "D'argent", "C est" -> "C'est"...
     title = re.sub(u"\\b([LDC]|Qu) (?=[AEIOUYHaeiouyhÀ-ÿ])",
                    u"\\1'", title, flags=re.U)
@@ -416,6 +447,10 @@ def canonical_folder(parent, title):
     for name in sorted(names):
         name = to_unicode(name)
         if name.lower() == key and os.path.isdir(os.path.join(to_unicode(parent), name)):
+            # Un ancien dossier tout en minuscules / majuscules n'est pas repris :
+            # le nouveau, correctement ecrit, le remplace.
+            if is_badly_cased(name) and not is_badly_cased(title):
+                return title
             return name
     return title
 
