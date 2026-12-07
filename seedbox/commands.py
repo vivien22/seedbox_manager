@@ -126,6 +126,8 @@ def cleanup_pipeline(torrent_id):
 # ------------------------------------------------------------------ Deluge
 
 def deluge():
+    import logging
+    logging.getLogger('deluge').addHandler(logging.NullHandler())
     from twisted.internet import reactor
     from deluge.ui.client import client
     return reactor, client

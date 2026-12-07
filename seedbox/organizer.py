@@ -844,6 +844,8 @@ def write_manifest(torrent_id, plan, files):
 # Importes ici pour que les fonctions de classement restent testables sans Deluge.
 
 def deluge():
+    import logging
+    logging.getLogger('deluge').addHandler(logging.NullHandler())
     from twisted.internet import reactor
     from deluge.ui.client import client
     return reactor, client
@@ -1154,10 +1156,37 @@ def discover(status):
     return added
 
 
+def cancel_orphans(present):
+    """Torrents supprimes directement dans Deluge (sans passer par le site) :
+    on retire leur manifeste en attente (la Pi chercherait des fichiers
+    disparus) et on abandonne leur tache d'organisation."""
+    now = time.time()
+
+    if os.path.isdir(SYNC_READY):
+        for name in os.listdir(SYNC_READY):
+            torrent_id = name[:-5]
+            path = os.path.join(SYNC_READY, name)
+            if (not name.endswith('.json') or not valid_torrent_id(torrent_id)
+                    or torrent_id in present or now - os.path.getmtime(path) < READD_MARGIN):
+                continue
+            if not os.path.isdir(SYNC_CANCELLED):
+                os.makedirs(SYNC_CANCELLED)
+            os.rename(path, os.path.join(SYNC_CANCELLED, name))
+            output(u'[ANNULE] %s supprimé de Deluge : manifeste retiré, la Pi ne le cherchera plus'
+                   % torrent_id)
+
+    for torrent_id in read_organizer_queue():
+        path = os.path.join(ORGANIZER_QUEUE, torrent_id + '.job')
+        if torrent_id in present or now - os.path.getmtime(path) < READD_MARGIN:
+            continue
+        move_to_failed(torrent_id, u'Torrent supprimé de Deluge')
+
+
 def on_overview(overview):
     """Etape 1 : liste legere de tous les torrents (label, termine)."""
     try:
         discover(overview)
+        cancel_orphans(set(to_unicode(k).lower() for k in overview))
     except Exception as exc:
         output(u'[ERREUR DECOUVERTE] ' + error_text(exc))
 
