@@ -60,6 +60,10 @@ MAX_OPERATION_ATTEMPTS = 3
 FAIL_AFTER_ERRORS = 20
 FAIL_AFTER_SECONDS = 30 * 60
 
+# Episodes d'une meme serie : un episode termine attend que les episodes
+# precedents en file soient envoyes a la Pi, au plus ce delai.
+ORDER_HOLD_MAX = 60 * 60
+
 # Garde-fou : si Deluge ne repond plus, on arrete le script.
 WATCHDOG_SECONDS = 120
 
@@ -934,8 +938,29 @@ def pending_attempts(pending, label, torrent_id):
     return attempts + 1
 
 
-def process_job(torrent_id, torrent):
-    """Retourne 'done', 'waiting' ou 'launched' (operation asynchrone envoyee)."""
+def job_episode_key(torrent):
+    """(serie en minuscules, (saison, episode) du premier episode) ou None."""
+    if not torrent:
+        return None
+    best = None
+    show = None
+    for item in torrent.get('files', []):
+        path = to_unicode(item.get('path', '')).replace(u'\\', u'/')
+        filename = path.split(u'/')[-1]
+        if not is_video(filename) or is_sample(path):
+            continue
+        info = episode_info(filename)
+        if info and (best is None or (info[1], info[2]) < best):
+            best = (info[1], info[2])
+            show = info[0] or show_from_torrent_name(torrent.get('name', u''))
+    if best is None or not show:
+        return None
+    return show.lower(), best
+
+
+def process_job(torrent_id, torrent, waiting_for=None):
+    """Retourne 'done', 'waiting' ou 'launched' (operation asynchrone envoyee).
+    waiting_for : episode precedent de la meme serie encore en file."""
     if torrent is None:
         raise Exception(u'Torrent absent de Deluge')
     if torrent.get('label') != LABEL:
@@ -991,7 +1016,20 @@ def process_job(torrent_id, torrent):
         launch_renames(torrent_id, plan, state, 1)
         return 'launched'
 
-    # 3. Manifeste
+    # 3. Ordre des episodes : on attend que les precedents soient partis
+    if waiting_for:
+        hold_since = float(state.get('hold_since') or 0)
+        if not hold_since:
+            state['hold_since'] = time.time()
+            write_organizer_state(torrent_id, state)
+            output(u'[ORDRE] %s attend %s avant d\'être envoyé à la Pi' % (torrent_id, waiting_for))
+            return 'waiting'
+        if time.time() - hold_since < ORDER_HOLD_MAX:
+            return 'waiting'
+        output(u'[ORDRE] %s : %s toujours absent après %d min, envoi quand même' % (
+            torrent_id, waiting_for, ORDER_HOLD_MAX // 60))
+
+    # 4. Manifeste
     for skipped in plan['skipped']:
         output(u'[IGNORE] Doublon non video : ' + skipped)
 
@@ -1148,12 +1186,26 @@ def on_status(status):
     waiting = 0
     succeeded = 0
 
+    # Episodes d'une meme serie dans l'ordre (S01E01, S01E02...)
+    keys = dict((torrent_id, job_episode_key(status.get(torrent_id))) for torrent_id in jobs)
+    jobs.sort(key=lambda t: (keys[t] is None, keys[t] or (u'', (0, 0)), t))
+    remaining = set(jobs)
+
     for torrent_id in jobs:
+        waiting_for = None
+        key = keys[torrent_id]
+        if key:
+            earlier = [keys[other] for other in remaining
+                       if other != torrent_id and keys.get(other)
+                       and keys[other][0] == key[0] and keys[other][1] < key[1]]
+            if earlier:
+                waiting_for = u'S%02dE%02d' % min(earlier)[1]
         try:
-            result = process_job(torrent_id, status.get(torrent_id))
+            result = process_job(torrent_id, status.get(torrent_id), waiting_for)
             if result == 'launched':
                 return  # stop() sera appele par le callback RPC
             if result == 'done':
+                remaining.discard(torrent_id)
                 succeeded += 1
             else:
                 waiting += 1
@@ -1163,6 +1215,7 @@ def on_status(status):
 
         except PermanentError as exc:
             move_to_failed(torrent_id, error_text(exc))
+            remaining.discard(torrent_id)
         except Exception as exc:
             message = error_text(exc)
             output(u'[ERREUR - TACHE CONSERVEE] ' + torrent_id + u' : ' + message)

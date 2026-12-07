@@ -355,12 +355,59 @@ def transfer_file(source, destination, size, status, on_playable):
     return "done"
 
 
-def process_manifest(filename, status, touched_folders):
+EPISODE_RE = re.compile(r"(?:^|[ ._\-])S(\d{1,2})[ ._\-]?E(\d{1,3})|(?:^|[ ._\-])(\d{1,2})x(\d{2,3})",
+                        re.I)
+
+
+def episode_key(path):
+    """(saison, episode) d'un fichier, ou None."""
+    match = EPISODE_RE.search(os.path.basename(path))
+    if not match:
+        return None
+    season, episode = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+    return int(season), int(episode)
+
+
+def file_order(path):
+    """Videos d'abord, dans l'ordre des episodes, puis le reste."""
+    key = episode_key(path)
+    return (not is_video(path), key is None, key or (0, 0), path)
+
+
+def manifest_show_and_episode(manifest):
+    """('Séries/<Serie>', (saison, episode) du 1er episode) ou (None, None)."""
+    best = None
+    show = None
+    for item in manifest.get("files") or []:
+        target = item.get("target") or ""
+        parts = target.split("/")
+        if len(parts) < 4 or not is_video(target):
+            continue
+        key = episode_key(target)
+        if key and (best is None or key < best):
+            best = key
+            show = "/".join(parts[:3])
+    return show, best
+
+
+def order_manifests(entries):
+    """entries : [(mtime, filename, manifest)]. Les episodes d'une meme serie
+    passent dans l'ordre (S01E01, S01E02...) ; les series et films entre eux
+    gardent leur ordre d'arrivee sur la seedbox."""
+    group_time = {}
+    keyed = []
+    for mtime, filename, manifest in entries:
+        show, episode = manifest_show_and_episode(manifest)
+        group = show or filename
+        group_time[group] = min(group_time.get(group, mtime), mtime)
+        keyed.append((group, episode or (0, 0), mtime, filename, manifest))
+    keyed.sort(key=lambda k: (group_time[k[0]], k[0], k[1], k[2]))
+    return [(filename, manifest) for _, _, _, filename, manifest in keyed]
+
+
+def process_manifest(filename, manifest, status, touched_folders):
     torrent_id = filename[:-5]
     log("=== MANIFESTE " + torrent_id + " ===")
-
-    raw = ssh("cat " + REMOTE_READY + "/" + filename)
-    manifest = json.loads(raw)
 
     if manifest.get("version") != 1:
         raise RuntimeError("Version de manifeste non prise en charge")
@@ -373,7 +420,7 @@ def process_manifest(filename, status, touched_folders):
 
     items = [validate_file(item) for item in files]
     # Videos d'abord (dans l'ordre des episodes), puis sous-titres et le reste
-    items.sort(key=lambda item: (not is_video(item[1]), item[1]))
+    items.sort(key=lambda item: file_order(item[1]))
 
     name = manifest.get("name") or os.path.basename(os.path.dirname(items[0][1]))
     states = [{"target": os.path.relpath(d, DEST_ROOT), "size": s, "state": "waiting"}
@@ -423,22 +470,36 @@ def main():
 
     try:
         listing = ssh("mkdir -p " + REMOTE_PROCESSED + " && find " + REMOTE_READY
-                      + " -maxdepth 1 -type f -name '*.json' -printf '%f\\n' | sort")
+                      + " -maxdepth 1 -type f -name '*.json' -printf '%T@ %f\\n'")
     except Exception as error:
         status.set("error", "Seedbox injoignable")
         status.error("Seedbox injoignable : " + str(error)[:300])
         status.push(force=True)
         return
 
-    manifests = [line.strip() for line in listing.splitlines()
-                 if TORRENT_RE.match(line.strip())]
-
     touched_folders = set()
     failures = 0
 
-    for filename in manifests:
+    # Lecture de tous les manifestes, puis traitement dans l'ordre des episodes
+    entries = []
+    for line in listing.splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) != 2 or not TORRENT_RE.match(parts[1]):
+            continue
+        mtime, filename = parts
         try:
-            process_manifest(filename, status, touched_folders)
+            manifest = json.loads(ssh("cat " + REMOTE_READY + "/" + filename))
+            entries.append((float(mtime), filename, manifest))
+        except Exception as error:
+            failures += 1
+            status.error(filename[:8] + "… : manifeste illisible : " + str(error)[:200])
+
+    ordered = order_manifests(entries)
+    manifests = [filename for filename, _ in ordered]
+
+    for filename, manifest in ordered:
+        try:
+            process_manifest(filename, manifest, status, touched_folders)
         except Exception as error:
             failures += 1
             status.error(filename[:-5][:8] + "… : " + str(error))

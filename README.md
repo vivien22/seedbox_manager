@@ -111,6 +111,17 @@ est injoignable, l'organiseur réessaie quelques fois puis garde le titre du
 fichier. Les réponses sont mises en cache (`state/tmdb-cache.json`) : un
 titre ne change plus une fois choisi.
 
+## Épisodes dans l'ordre
+
+Quand plusieurs épisodes d'une même série arrivent en même temps, ils sont
+envoyés à la Pi et ajoutés à Kodi dans l'ordre (S01E01, S01E02, S01E03…) :
+
+- sur la seedbox, un épisode terminé attend que les épisodes précédents
+  encore en file soient partis (au plus 1 heure, au cas où l'un d'eux serait
+  bloqué) ; le journal l'indique par `[ORDRE]` ;
+- sur la Pi, les manifestes sont traités dans l'ordre des épisodes, et dans
+  un pack, les épisodes sont téléchargés dans l'ordre.
+
 ## Torrents ajoutés directement dans Deluge
 
 Un torrent ajouté à la main dans Deluge est traité comme un envoi depuis le
