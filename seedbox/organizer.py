@@ -1009,18 +1009,43 @@ def process_job(torrent_id, torrent):
 # dans Deluge. Au tout premier passage, les torrents deja termines sont
 # consideres comme connus (deja traites avant cette fonction) et ignores.
 
-def tracked(torrent_id):
-    """Le torrent est-il deja suivi par la chaine seedbox -> Pi ?"""
-    candidates = [
+READD_MARGIN = 60  # secondes
+
+
+def tracked(torrent_id, time_added=0):
+    """Le torrent est-il deja suivi par la chaine seedbox -> Pi ?
+
+    Un torrent supprime puis remis dans Deluge garde le meme identifiant :
+    s'il a ete ajoute APRES la fin de son precedent traitement, les traces de
+    ce traitement sont effacees et il est traite a nouveau."""
+    active = [
         os.path.join(ORGANIZER_QUEUE, torrent_id + '.job'),
+        os.path.join(COMMANDS, torrent_id + '.remove'),
+    ]
+    if any(os.path.exists(path) for path in active):
+        return True
+
+    history = [
         os.path.join(ORGANIZER_PROCESSED, torrent_id + '.job'),
         os.path.join(ORGANIZER_FAILED, torrent_id + '.job'),
+        os.path.join(ORGANIZER_FAILED, torrent_id + '.reason'),
         os.path.join(SYNC_READY, torrent_id + '.json'),
         os.path.join(SYNC_PROCESSED, torrent_id + '.json'),
         os.path.join(SYNC_CANCELLED, torrent_id + '.json'),
-        os.path.join(COMMANDS, torrent_id + '.remove'),
     ]
-    return any(os.path.exists(path) for path in candidates)
+    existing = [path for path in history if os.path.exists(path)]
+    if not existing:
+        return False
+
+    last_done = max(os.path.getmtime(path) for path in existing)
+    if time_added and float(time_added) > last_done + READD_MARGIN:
+        for path in existing:
+            os.unlink(path)
+        output(u'[DECOUVERTE] Torrent remis dans Deluge apres traitement, nouveau traitement : '
+               + torrent_id)
+        return False
+
+    return True
 
 
 def enqueue_job(torrent_id):
@@ -1066,8 +1091,16 @@ def discover(status):
     known = set(data.get('known', []))
     added = []
 
+    initialized_at = float(data.get('initialized_at', 0))
     for torrent_id in sorted(labeled):
-        if torrent_id in known or not valid_torrent_id(torrent_id) or tracked(torrent_id):
+        if not valid_torrent_id(torrent_id):
+            continue
+        time_added = float(labeled[torrent_id].get('time_added', 0) or 0)
+        if torrent_id in known:
+            if time_added <= initialized_at + READD_MARGIN:
+                continue
+            known.discard(torrent_id)  # remis dans Deluge depuis
+        if tracked(torrent_id, time_added):
             continue
         enqueue_job(torrent_id)
         added.append(torrent_id)
@@ -1076,7 +1109,7 @@ def discover(status):
 
     # On oublie les torrents qui ne sont plus dans Deluge
     still_known = sorted(known & set(labeled))
-    if still_known != sorted(known):
+    if still_known != sorted(data.get('known', [])):
         data['known'] = still_known
         write_discovery(data)
 
@@ -1145,7 +1178,7 @@ def on_status(status):
 
 def on_connected(result):
     _, client = deluge()
-    d = client.core.get_torrents_status({}, ['name', 'label', 'is_finished'])
+    d = client.core.get_torrents_status({}, ['name', 'label', 'is_finished', 'time_added'])
     d.addCallback(on_overview)
     d.addErrback(on_error)
 
